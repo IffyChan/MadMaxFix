@@ -276,6 +276,48 @@ static uint64_t hk_ScrapRew(void* self, void* ctx, uint64_t msg, uint64_t r9) {
     return 1;
 }
 
+// The game itself computes the payout: GetScrapCrewReward calls a local calculator and
+// reacts to its answer (2 = reward available, 0/1 = nothing to pay). WB's server used to
+// override that answer. Answering the calculator instead keeps the node's own bookkeeping
+// (connected variable, "success" pin, challenge counters) and never calls the script VM
+// by hand from inside the node.
+// ---------------------------------------------------------------------------
+typedef int (*ScrapCalcFn)(void* mgr, int* amount);
+static ScrapCalcFn o_ScrapCalc;
+static volatile LONG g_scrapPaid;
+
+// The calculator starts with: push r12; sub rsp,40h
+static uint64_t FindScrapCalc(void) {
+    uint8_t b[0x50];
+    if (!ReadMem(B->scrap, b, sizeof(b))) return 0;
+    for (int i = 0; i + 5 <= (int)sizeof(b); i++) {
+        if (b[i] != 0xE8) continue;
+        uint64_t t = B->scrap + i + 5 + (int64_t)*(int32_t*)(b + i + 1);
+        uint8_t p[6];
+        if (ReadMem(t, p, 6) && p[0] == 0x41 && p[1] == 0x54 && p[2] == 0x48 &&
+            p[3] == 0x83 && p[4] == 0xEC && p[5] == 0x40) return t;
+    }
+    return 0;
+}
+
+static int hk_ScrapCalc(void* mgr, int* amount) {
+    int r = o_ScrapCalc(mgr, amount);
+    if (r == 2) return r;                     // the game already has a payout
+    uint8_t* m = *(uint8_t**)B->mgrPtr;
+    int minutes = m ? *(int*)(m + 0xE08) : 0;
+    if (minutes < 0) minutes = 0;
+    long long per = (long long)minutes * g_scrapPerHour / 60;
+    if (per > g_scrapCap) per = g_scrapCap;
+    if (per <= 0) {
+        Log("Scrap Crew: %d minutes offline, no reward yet.", minutes);
+        return r;
+    }
+    if (InterlockedCompareExchange(&g_scrapPaid, 1, 0) != 0) return r;
+    if (amount) *amount = (int)(per * 10);
+    Log("Scrap Crew: %d minutes offline -> %lld scrap per stronghold.", minutes, per);
+    return 2;
+}
+
 static void InstallScrapCrew(void) {
     g_scrapEnabled = GetPrivateProfileIntA("ScrapCrew", "Enabled", 1, g_ini);
     g_scrapPerHour = GetPrivateProfileIntA("ScrapCrew", "ScrapPerHour", 100, g_ini);
@@ -285,6 +327,17 @@ static void InstallScrapCrew(void) {
     if (g_scrapCap > 500) g_scrapCap = 500;   // the game's script caps each payout at 500 anyway
     Log("ScrapCrew.Enabled=%d ScrapPerHour=%d ScrapCap=%d", g_scrapEnabled, g_scrapPerHour, g_scrapCap);
     if (!g_scrapEnabled) return;
+    uint64_t calc = FindScrapCalc();
+    if (calc) {
+        if (MH_CreateHook((LPVOID)calc, (LPVOID)hk_ScrapCalc, (LPVOID*)&o_ScrapCalc) == MH_OK &&
+            MH_EnableHook((LPVOID)calc) == MH_OK) {
+            Log("Scrap Crew fix active (reward calculator at %llX).", calc);
+            return;
+        }
+        Log("Scrap Crew: ERROR hooking the calculator; falling back to the node hook.");
+    } else {
+        Log("Scrap Crew: reward calculator not recognized; falling back to the node hook.");
+    }
     if (!SigAt(B->scrap, B->sigScrap)) {
         Log("Scrap Crew: script node does not match build %s; nothing changed.", B->name);
         return;

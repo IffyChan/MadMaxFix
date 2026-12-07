@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased
+- **Scrap Crew** now answers the game's own payout calculator instead of replacing the script node. `GetScrapCrewReward` keeps its bookkeeping (connected variable, `success` pin, challenge counters) and the mod no longer calls `FirePin` from inside the node handler. The node hook is kept as a fallback for builds whose calculator cannot be located.
+
 ## 1.2.0 - 2026-10-06
 First public release.
 - **Steam support** (build 2015-10-22) in addition to GOG (build 2015-12-01). On Steam the hooks are installed once the game has decrypted its code in memory; the DRM is not touched.
